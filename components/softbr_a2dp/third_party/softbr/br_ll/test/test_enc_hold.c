@@ -60,9 +60,10 @@ static br_engine_t *linked(bool periph)
 	return e;
 }
 
+static uint8_t g_tid; /* the transaction ID in the top bit of the handle */
 static void vendor(br_engine_t *e, uint8_t sub, const uint8_t *arg, uint8_t n)
 {
-	uint8_t h4[64] = { 0x01u, 0x31u, 0xFCu, (uint8_t)(7u + n), 'B', 'R', 'C', '6', sub, 0x00u, 0x0Bu };
+	uint8_t h4[64] = { 0x01u, 0x31u, 0xFCu, (uint8_t)(7u + n), 'B', 'R', 'C', '6', sub, 0x00u, (uint8_t)(0x0Bu | g_tid << 7) };
 	if (n != 0u) {
 		memcpy(&h4[11], arg, n);
 	}
@@ -148,6 +149,26 @@ static int stop_and_stray(const uint8_t *pdu, uint16_t n)
 	CHECK(g_on == 1u && !e->enc_hold, "on again");
 	const pkt_t f = next(e);
 	CHECK(f.llid == BR_LLID_L2CAP_START && f.enc, "the frame goes, in cipher");
+	return 0;
+}
+
+/* LMP_start_encryption_req goes in the transaction of the LMP_encryption_mode_req, ours or the peripheral's (4.2.5). */
+static int start_in_its_transaction(uint8_t tid)
+{
+	br_engine_t *e = linked(false);
+	vendor(e, BR_VS_STOP_ENC_LMP, NULL, 0u);
+	e->state = BR_STATE_CONNECTED;
+	(void)next(e);
+	br_i_process_acl_ack(e);
+	const uint8_t start[32] = { 1u, 2u, 3u }, taken[2] = { (uint8_t)((3u << 1) | tid), 17u };
+	g_tid = tid;
+	vendor(e, BR_VS_START_ENC, start, 32u);
+	g_tid = 0u;
+	const pkt_t p = next(e);
+	CHECK(g_status == 0u && p.llid == BR_LLID_LMP && p.first == (uint8_t)((17u << 1) | tid), "the start has its ID");
+	br_i_process_acl_ack(e);
+	heard(e, taken, 2u);
+	CHECK(g_on == 1u && e->enc_tx_on, "and is answered with it");
 	return 0;
 }
 
@@ -310,7 +331,8 @@ static int voice_meanwhile(void)
 int main(void)
 {
 	if (stop_and_stray(k_no_pause, 5u) != 0 || stop_and_stray(k_no_mode, 3u) != 0 || stop_and_stray(k_started, 2u) != 0 ||
-	    stop_with_a_piece_in_flight() != 0 || asked_and_refused() != 0 || both_asked() != 0 || voice_meanwhile() != 0) {
+	    stop_with_a_piece_in_flight() != 0 || asked_and_refused() != 0 || both_asked() != 0 || voice_meanwhile() != 0 ||
+	    start_in_its_transaction(0u) != 0 || start_in_its_transaction(1u) != 0) {
 		return 1;
 	}
 	printf("test_enc_hold: OK\n");

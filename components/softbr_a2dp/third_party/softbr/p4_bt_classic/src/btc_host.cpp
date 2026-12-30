@@ -1019,7 +1019,7 @@ static void cb_start_encryption(void *ctx, const uint8_t en_rand[16], const uint
     p[3] = BR_VENDOR_MAGIC_3;
     p[4] = BR_VS_START_ENC;
     p[5] = (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu);
-    p[6] = (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu);
+    p[6] = (uint8_t)(((BR_ACL_HANDLE_BASE >> 8) & 0x0Fu) | (rt->lmp.enc_tid << 7)); /* local change: whose transaction */
     memcpy(&p[7], en_rand, 16u);
     memcpy(&p[23], kc_prime, 16u);
     send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
@@ -1052,7 +1052,8 @@ static void cb_start_encryption_aes(void *ctx, const uint8_t en_rand[16], const 
         rt->status.phase = BTC_PHASE_ENCRYPTING;
     }
     uint8_t p[47] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_START_ENC,
-                      (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu), (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu) };
+                      (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu),
+                      (uint8_t)(((BR_ACL_HANDLE_BASE >> 8) & 0x0Fu) | (rt->lmp.enc_tid << 7)) };
     memcpy(&p[7], en_rand, 16u);
     memcpy(&p[23], key, 16u);
     memcpy(&p[39], iv, 8u);

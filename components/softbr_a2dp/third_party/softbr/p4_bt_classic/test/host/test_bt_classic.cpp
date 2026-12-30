@@ -285,10 +285,23 @@ static void harness_on_slots(void *ctx, uint8_t slots, uint8_t why, uint8_t err)
     h->master_slots_why = why;
 }
 
+/* Local change: a central that waits for a part of the setup which the module leaves out as the peripheral (its half of the
+ * authentication after a new pairing): time goes on, true. */
+static bool time_goes_on(btc_lmp_t *central, btc_lmp_t *other = nullptr)
+{
+    btc_lmp_t *l = central->setup_wait != 0u || central->enc_wait != 0u ? central : other;
+    if (!l || (l->setup_wait == 0u && l->enc_wait == 0u)) {
+        return false;
+    }
+    btc_lmp_on_tick(l);
+    return true;
+}
+
 static void pump_lmp_wire(LmpTestHarness &h)
 {
     int guard = 0;
-    while (!h.wire.empty() && guard++ < 256) {
+    while ((!h.wire.empty() || time_goes_on(&h.master)) && guard++ < 256) {
+        if (h.wire.empty()) continue;
         LmpPkt pkt = std::move(h.wire.front());
         h.wire.pop_front();
         if (pkt.from_master) {
@@ -370,7 +383,8 @@ static int test_lmp_ssp_and_legacy(void)
     btc_lmp_start(&h.slave, master_bd, BTC_LMP_GOAL_CONNECT);
     btc_lmp_start(&h.master, slave_bd, BTC_LMP_GOAL_CONNECT);
     /* Intercept Slave's LMP_features_res in wire to clear SSP & Extended Features bits (BT 2.0 speaker) */
-    while (!h.wire.empty()) {
+    while (!h.wire.empty() || time_goes_on(&h.master)) {
+        if (h.wire.empty()) continue;
         LmpPkt pkt = std::move(h.wire.front());
         h.wire.pop_front();
         if (!pkt.from_master && (pkt.bytes[0] >> 1) == 40u && pkt.bytes.size() >= 9u) {
@@ -2572,7 +2586,8 @@ static void sw_stop_enc(void *ctx)
 static void sw_pump(SwHarness &h)
 {
     int guard = 0;
-    while (!h.wire.empty() && guard++ < 512) {
+    while ((!h.wire.empty() || time_goes_on(&h.lmp[1], &h.lmp[0])) && guard++ < 512) {
+        if (h.wire.empty()) continue;
         auto pkt = std::move(h.wire.front());
         h.wire.pop_front();
         const int from = pkt.first, to = 1 - from;
@@ -3150,7 +3165,8 @@ static void vc_removed(void *ctx, uint8_t reason)
 static void vc_pump(VcHarness &h)
 {
     int guard = 0;
-    while (!h.wire.empty() && guard++ < 512) {
+    while ((!h.wire.empty() || time_goes_on(&h.lmp[1], &h.lmp[0])) && guard++ < 512) {
+        if (h.wire.empty()) continue;
         auto pkt = std::move(h.wire.front());
         h.wire.pop_front();
         const int from = pkt.first, to = 1 - from;
@@ -3927,7 +3943,8 @@ static int enc_key_size_case(uint8_t size, bool *ok, uint8_t *err, int *starts, 
         const uint8_t acc[2] = { (uint8_t)(3u << 1), 16u };
         btc_lmp_on_pdu(&h.master, acc, 2u);
     }
-    for (int guard = 0; !h.wire.empty() && guard < 256; guard++) {
+    for (int guard = 0; (!h.wire.empty() || time_goes_on(&h.master)) && guard < 256; guard++) {
+        if (h.wire.empty()) continue;
         LmpPkt pkt = std::move(h.wire.front());
         h.wire.pop_front();
         const uint8_t op = (uint8_t)(pkt.bytes[0] >> 1);
@@ -4888,6 +4905,7 @@ struct SnBench {
         btc_lmp_set_peripheral(&h.lmp[1], false);
         btc_lmp_start(&h.lmp[1], bd[0], BTC_LMP_GOAL_CONNECT);
         pump();
+        h.lmp[0].sn_idle = h.lmp[1].sn_idle = 0u; /* the quiet time is counted from here, without that of the setup */
     }
     int switches = 0;
     static VcSide *vs(void *c) { SnSide *s = static_cast<SnSide *>(c); return &s->b->side[s->id]; }
@@ -5291,7 +5309,8 @@ struct PairBench {
     }
     void pump()
     {
-        for (int guard = 0; !wire.empty() && guard < 2000; guard++) {
+        for (int guard = 0; (!wire.empty() || time_goes_on(&a, &b)) && guard < 2000; guard++) {
+            if (wire.empty()) continue;
             LmpPkt p = std::move(wire.front());
             wire.pop_front();
             if (!p.from_master && !b_has_ssp && (p.bytes[0] >> 1) == 40u && p.bytes.size() >= 9u) {
@@ -5761,7 +5780,8 @@ static int test_pairing_holds_its_course(void)
         btc_lmp_start_peripheral(&h.b, kPairA);
         btc_lmp_start(&h.a, kPairB, BTC_LMP_GOAL_CONNECT);
         unsigned refusals = 0u, asked = 0u;
-        for (int guard = 0; !h.wire.empty() && guard < 2000; guard++) {
+        for (int guard = 0; (!h.wire.empty() || time_goes_on(&h.a)) && guard < 2000; guard++) {
+            if (h.wire.empty()) continue;
             LmpPkt p = std::move(h.wire.front());
             h.wire.pop_front();
             asked += p.from_master && (p.bytes[0] >> 1) == 127u && p.bytes[1] == 25u;
@@ -6127,6 +6147,279 @@ static int test_pairing_keeps_the_order(void)
     return 0;
 }
 
+/* Local change: the order of a setup as the central, against a speaker in security mode 4 (Core Spec Vol 3 Part C 5.2.2) that
+ * keeps to Vol 2 Part C 4.2.1.1, 2.5.1 and 4.2.5.1. The board used to pair and encrypt before the connection was complete,
+ * asked for encryption over the speaker's half of the mutual authentication, and answered requests it has to refuse: the two
+ * sides then made different keys, or the speaker waited for a start that never came. */
+struct OrderBench : LmpTestHarness {
+    OrderBench()
+    {
+        btc_lmp_ops_t m = {}, s = {};
+        m.ctx = s.ctx = this;
+        m.send_lmp = harness_send_master;
+        s.send_lmp = harness_send_slave;
+        m.start_encryption = harness_start_enc_master;
+        m.random_bytes = s.random_bytes = harness_rand;
+        m.on_link_key = harness_on_lk;
+        m.on_setup_done = harness_on_done;
+        btc_lmp_init(&master, &m, kBoard, "Board", "0000");
+        btc_lmp_init(&slave, &s, kSpeaker, "Speaker", "0000");
+        slave.is_slave_sim = true;
+    }
+    bool early = false; /* pairing, authentication or encryption before our LMP_setup_complete */
+    static constexpr uint8_t kBoard[6] = {0x36, 0x10, 0xAA, 0xBB, 0xCC, 0xDD}, kSpeaker[6] = {0x99, 0x88, 0x77, 0x66, 0x55, 0x44};
+
+    void start()
+    {
+        btc_lmp_start(&slave, kBoard, BTC_LMP_GOAL_CONNECT);
+        btc_lmp_start(&master, kSpeaker, BTC_LMP_GOAL_CONNECT);
+    }
+    bool step() /* one PDU to its side */
+    {
+        if (wire.empty()) return false;
+        const LmpPkt pkt = wire.front();
+        wire.pop_front();
+        if (pkt.from_master) {
+            /* LMP_io_capability_req, LMP_au_rand and the like */
+            const uint8_t op = pkt.bytes[0] >> 1;
+            early = early || (sent(49u) == 0 && (op == 11u || op == 15u || (op == 127u && pkt.bytes[1] == 25u)));
+            btc_lmp_on_pdu(&slave, pkt.bytes.data(), (uint8_t)pkt.bytes.size());
+            return true;
+        }
+        if (pkt.bytes.size() >= 2u && (pkt.bytes[0] >> 1) == 3u && pkt.bytes[1] == 17u) {
+            btc_lmp_on_encryption_state(&master, 0x00u, true);
+        }
+        btc_lmp_on_pdu(&master, pkt.bytes.data(), (uint8_t)pkt.bytes.size());
+        return true;
+    }
+    void run()
+    {
+        for (int i = 0; i < 400 && step(); i++) {}
+    }
+    void ticks(int n)
+    {
+        while (n-- > 0) btc_lmp_on_tick(&master);
+    }
+    int sent(uint8_t op) const { return (int)std::count(master_tx_log_ops.begin(), master_tx_log_ops.end(), op); }
+    /* a PDU of the speaker, with its transaction ID, and what the board sends for it */
+    std::vector<std::vector<uint8_t>> say(std::vector<uint8_t> pdu)
+    {
+        std::deque<LmpPkt> before;
+        before.swap(wire);
+        pdu[0] = (uint8_t)((pdu[0] << 1) | 1u);
+        btc_lmp_on_pdu(&master, pdu.data(), (uint8_t)pdu.size());
+        std::vector<std::vector<uint8_t>> out;
+        for (const auto &p : wire) out.push_back(p.bytes);
+        wire.swap(before);
+        return out;
+    }
+    std::vector<std::vector<uint8_t>> challenge()
+    {
+        std::vector<uint8_t> au(17u, 0x5Au);
+        au[0] = 11u;
+        return say(au);
+    }
+    void bonded(const uint8_t key[16])
+    {
+        btc_lmp_set_link_key(&master, key);
+        btc_lmp_set_link_key(&slave, key);
+    }
+};
+constexpr uint8_t OrderBench::kBoard[6], OrderBench::kSpeaker[6];
+
+static bool one_answer(const std::vector<std::vector<uint8_t>> &out, std::vector<uint8_t> pdu)
+{
+    pdu[0] = (uint8_t)((pdu[0] << 1) | 1u);
+    return out.size() == 1u && out[0] == pdu;
+}
+
+static int test_lmp_setup_comes_before_security(void)
+{
+    static const uint8_t key[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    /* a new pairing: LMP_setup_complete first, then the pairing, then encryption */
+    {
+        OrderBench h;
+        h.start();
+        h.run();
+        h.ticks(2);
+        h.run();
+        CHECK(h.master_done && h.master_ok && h.master.encrypted, "paired and encrypted");
+        CHECK(h.sent(49u) == 1 && !h.early, "after LMP_setup_complete");
+    }
+    /* it waits for the speaker's LMP_setup_complete, which a device in mode 3 sends after its own security procedures */
+    {
+        OrderBench h;
+        h.bonded(key);
+        h.start();
+        while (h.sent(49u) == 0 && h.step()) {}
+        CHECK(h.sent(49u) == 1 && h.sent(11u) == 0, "our half of the setup is done, no challenge yet");
+        h.wire.clear();
+        (void)h.say({ 49u });
+        CHECK(h.sent(11u) == 1 && h.sent(49u) == 1, "with the speaker's it goes on");
+    }
+    /* a speaker that never sends it is not waited for for ever */
+    {
+        OrderBench h;
+        h.bonded(key);
+        h.start();
+        while (h.sent(49u) == 0 && h.step()) {}
+        h.wire.clear();
+        h.ticks(1);
+        CHECK(h.sent(11u) == 0, "a moment");
+        h.ticks(1);
+        CHECK(h.sent(11u) == 1 && !h.master_done, "then without it");
+        h.ticks(5);
+        (void)h.say({ 49u });
+        CHECK(h.sent(11u) == 1, "and once");
+    }
+    std::printf("PASS: the setup is complete before pairing and encryption\n");
+    return 0;
+}
+
+static int test_lmp_both_have_the_same_key(void)
+{
+    static const uint8_t key[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    /* after a new pairing the speaker's half of the mutual authentication comes before encryption */
+    {
+        OrderBench h;
+        h.start();
+        h.run();
+        CHECK(h.master.authenticated && h.sent(15u) == 0, "the speaker's turn");
+        const auto out = h.challenge();
+        CHECK(out.size() == 2u && (out[0][0] >> 1) == 12u && (out[1][0] >> 1) == 15u, "LMP_sres, then LMP_encryption_mode_req");
+        h.ticks(4);
+        CHECK(h.sent(15u) == 1, "once");
+    }
+    /* a speaker that leaves it out */
+    {
+        OrderBench h;
+        h.start();
+        h.run();
+        h.ticks(1);
+        CHECK(h.sent(15u) == 0, "a moment");
+        h.ticks(1);
+        h.run();
+        CHECK(h.sent(15u) == 1 && h.master_ok && h.master.encrypted, "then without it");
+    }
+    /* with a saved key nothing is waited for */
+    {
+        OrderBench h;
+        h.bonded(key);
+        h.start();
+        h.run();
+        CHECK(h.master_ok && h.master.encrypted && std::memcmp(h.master.last_kc_prime, h.slave.last_kc_prime, 16) == 0, "at once");
+    }
+    /* both ask at the same time: the central's goes on (2.5.1), and its number makes the key */
+    {
+        OrderBench h;
+        h.bonded(key);
+        h.start();
+        while (!h.master.waiting_sres && h.step()) {}
+        CHECK(one_answer(h.challenge(), { 4u, 11u, 0x23u }), "the speaker's is refused");
+        h.run();
+        CHECK(h.master_ok && std::memcmp(h.master.last_kc_prime, h.slave.last_kc_prime, 16) == 0, "the same key");
+    }
+    /* none between our request for encryption and its start (4.2.5.1) */
+    {
+        OrderBench h;
+        h.bonded(key);
+        h.start();
+        while (h.sent(15u) == 0 && h.step()) {}
+        uint8_t aco[12];
+        std::memcpy(aco, h.master.latest_aco, 12u);
+        CHECK(one_answer(h.challenge(), { 4u, 11u, 0x24u }) && std::memcmp(aco, h.master.latest_aco, 12u) == 0, "refused");
+        h.run();
+        CHECK(h.master_ok && std::memcmp(h.master.last_kc_prime, h.slave.last_kc_prime, 16) == 0, "the same key");
+        CHECK(h.challenge().size() == 1u && h.master.encrypted, "with encryption on it is answered");
+    }
+    std::printf("PASS: both sides make the key of the same authentication\n");
+    return 0;
+}
+
+static int test_lmp_speaker_asks_for_encryption(void)
+{
+    static const uint8_t key[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    /* it is on: accepted, the speaker would hold its traffic back until a start that does not come */
+    {
+        OrderBench h;
+        h.bonded(key);
+        h.start();
+        h.run();
+        for (uint8_t mode = 1u; mode <= 2u; mode++) {
+            CHECK(one_answer(h.say({ 15u, mode }), { 4u, 15u, 0x24u }) && h.master.encrypted, "refused, and it stays on");
+        }
+    }
+    /* our own request is on its way */
+    {
+        OrderBench h;
+        h.bonded(key);
+        h.start();
+        while (h.sent(15u) == 0 && h.step()) {}
+        CHECK(one_answer(h.say({ 15u, 1u }), { 4u, 15u, 0x23u }), "ours goes on");
+        h.run();
+        CHECK(h.master_ok && h.master.encrypted && h.sent(16u) == 1, "to its end");
+    }
+    /* our challenge is */
+    {
+        OrderBench h;
+        h.bonded(key);
+        h.start();
+        while (!h.master.waiting_sres && h.step()) {}
+        h.master.has_aco = true;
+        CHECK(one_answer(h.say({ 15u, 1u }), { 4u, 15u, 0x2Au }), "that goes on first");
+        h.run();
+        CHECK(h.master_ok && h.master.encrypted, "and then ours");
+    }
+    /* it has asked for our key and not shown its own: anybody can do that */
+    {
+        OrderBench h;
+        h.bonded(key);
+        h.start();
+        while (h.sent(49u) == 0 && h.step()) {}
+        h.wire.clear();
+        CHECK(h.challenge().size() == 1u && h.master.has_aco && !h.master.authenticated, "answered, before our own challenge");
+        CHECK(one_answer(h.say({ 15u, 1u }), { 4u, 15u, 0x25u }) && !h.master.enc_started, "no encryption before that");
+        h.ticks(2);
+        CHECK(h.sent(11u) == 1 && !h.master_done, "which goes out as ever");
+    }
+    /* it starts another pairing while we wait for its half of the authentication */
+    {
+        OrderBench h;
+        h.start();
+        h.run();
+        CHECK(h.master.enc_wait != 0u, "waiting");
+        (void)h.say({ 127u, 25u, 3u, 0u, 2u });
+        CHECK(h.master.ssp_active, "another pairing");
+        h.ticks(4);
+        CHECK(h.sent(15u) == 0, "no request in the middle of it");
+    }
+    /* it asks first, while we wait for its half of the authentication or to ask again: we go on from there, in its transaction */
+    for (int again = 0; again < 2; again++) {
+        OrderBench h;
+        h.start();
+        h.run();
+        if (again) {
+            h.ticks(2);
+            h.wire.clear();
+            (void)h.say({ 4u, 15u, 0x25u });
+            CHECK(!h.master.enc_started && h.master.enc_retry_in != 0u, "ours was refused");
+        }
+        const int asked = h.sent(15u);
+        const auto out = h.say({ 15u, 1u });
+        CHECK(out.size() == 2u && out[0] == std::vector<uint8_t>({ (uint8_t)((3u << 1) | 1u), 15u }) &&
+              out[1] == std::vector<uint8_t>({ (uint8_t)((16u << 1) | 1u), 16u }), "accepted, and the key's size with its ID");
+        CHECK(h.master.enc_tid == 1u, "the start too");
+        h.ticks(6);
+        CHECK(h.sent(15u) == asked, "no request of our own");
+        h.wire.clear();
+        (void)h.say({ 3u, 16u });
+        btc_lmp_on_encryption_state(&h.master, 0x00u, true);
+        CHECK(h.master_done && h.master_ok && h.master.encrypted, "the setup is done with it");
+    }
+    std::printf("PASS: a speaker that asks for encryption itself\n");
+    return 0;
+}
+
 int main(void)
 {
     std::printf("=== p4_bt_classic host tests ===\n");
@@ -6142,6 +6435,9 @@ int main(void)
     if (test_lmp_peer_stays_on_one_slot_without_a_loop() != 0) return 1;
     if (test_lmp_keeps_a_trace_of_the_link() != 0) return 1;
     if (test_lmp_pairing_request_refused_at_first_is_sent_again() != 0) return 1;
+    if (test_lmp_setup_comes_before_security() != 0) return 1; /* local change */
+    if (test_lmp_both_have_the_same_key() != 0) return 1; /* local change */
+    if (test_lmp_speaker_asks_for_encryption() != 0) return 1; /* local change */
     if (test_lmp_as_peripheral() != 0) return 1;
     if (test_lmp_peripheral_refuses_three_slots() != 0) return 1;
     if (test_lmp_central_lets_the_peripheral_send_three_slots() != 0) return 1;

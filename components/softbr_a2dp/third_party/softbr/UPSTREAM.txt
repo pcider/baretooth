@@ -197,6 +197,16 @@ in a PIN pairing we started, and the second PIN ("1234") is for that link only; 
 for (ask_name); who opened the link decides whether it may pair, whatever the role is now (peer_opened). btc_host.cpp: a
 bond's name is written from an encrypted link, when it changed.
 
+The order of a setup as the central, marked "local change" in btc_lmp.cpp/.h: upstream paired and encrypted before its
+LMP_setup_complete (security mode 3). It now follows the accepted LMP_host_connection_req, and pairing, authentication
+and encryption come after the peer's LMP_setup_complete or two ticks without it (host_connected, setup_wait). After a
+new pairing the peer's own LMP_au_rand is waited for just as long before LMP_encryption_mode_req (encrypt_next,
+enc_wait). An LMP_au_rand that crosses ours or comes while encryption starts is refused (0x23, 0x24), and an
+LMP_encryption_mode_req of the peripheral is refused or carried through (enc_refusal). The key size and the start go in
+the transaction of the LMP_encryption_mode_req (enc_tid; the top bit of the handle in BR_VS_START_ENC). Tests:
+test_lmp_setup_comes_before_security, test_lmp_both_have_the_same_key, test_lmp_speaker_asks_for_encryption,
+start_in_its_transaction in br_ll/test/test_enc_hold.c.
+
 Other limits, marked "local change": sbc_enc.c keeps the bitpool within what the channel mode has bits for (128 for mono
 and dual channel, 250), and btc_l2cap_avdtp.cpp refuses a configuration that asks for more; a media channel only after
 AVDTP_OPEN; an SDP answer with a continuation and no bytes ends the question; br_engine.c checks an L2CAP length before

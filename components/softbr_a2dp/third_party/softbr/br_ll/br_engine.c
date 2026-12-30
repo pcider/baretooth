@@ -3312,7 +3312,8 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		break;
 	}
 	case BR_VS_START_ENC: {
-		/* [magic4][0x05][handle_lo][handle_hi][en_rand16][kc_prime16] (total 39 B) */
+		/* [magic4][0x05][handle_lo][handle_hi][en_rand16][kc_prime16] (total 39 B); local change: the top bit of
+		 * handle_hi is the transaction ID, that of the LMP_encryption_mode_req (Vol 2 Part C 4.2.5) */
 		if (e->state != BR_STATE_CONNECTED || BR_PERIPH(e) || plen < 39u || e->l2cap_paused_for_enc) {
 			/* local change: nor while it starts or stops: the packets on their way have the key there is */
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x0Cu, NULL, 0u);
@@ -3322,7 +3323,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		const uint8_t *kc_prime = &param[23];
 
 		uint8_t pdu[17];
-		pdu[0] = (uint8_t)((17u << 1) | 0u); /* LMP_start_encryption_req, TID=0 */
+		pdu[0] = (uint8_t)((17u << 1) | (param[6] >> 7)); /* LMP_start_encryption_req */
 		memcpy(&pdu[1], en_rand, 16);
 		if (!enqueue_lmp_tx(e, pdu, 17u)) {
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x07u, NULL, 0u);
