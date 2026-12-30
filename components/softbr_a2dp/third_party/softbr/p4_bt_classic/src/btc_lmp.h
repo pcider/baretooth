@@ -238,6 +238,13 @@ typedef struct btc_lmp {
      * authenticating us): sent again after BTC_LMP_ENC_RETRY_TICKS, BTC_LMP_ENC_RETRIES times at most. */
     uint8_t enc_retry_in;
     uint8_t enc_retries;
+    uint8_t enc_tid; /* local change: the transaction ID of the LMP_encryption_mode_req, for all of its start (4.2.5) */
+    /* Local change, the order of a setup as the central (host_connected, encrypt_next): ticks left to wait for the peer's
+     * LMP_setup_complete, and for its half of the authentication after a new pairing */
+    uint8_t setup_wait;
+    uint8_t enc_wait;
+    bool    key_is_new;  /* made on this link */
+    bool    peer_asked;  /* the peer has authenticated us with it */
 
     uint8_t peer_confirm_le[16];
     bool    peer_confirm_rcvd;

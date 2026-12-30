@@ -39,6 +39,11 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic 
 - **Better sound from an ESP32-C6 to a C3 or S3**: 289 kbit/s instead of 240 with the standard memory setting. The receiving
   board missed some packets right after its own answers, and they had to be sent again.
 - Encryption with a key shorter than 16 bytes used a wrong key, so a link to a device that insists on one failed.
+- **Connecting follows the order phones use**: the connection is completed first, and pairing and encryption come after it.
+  A speaker that checked the key at the same moment as this board could end up with a different one, and nothing sent after
+  that arrived. A speaker that asked for encryption on a link that already had it could wait for a start that never came.
+  Tested on a computer, not with real devices yet. Pairing takes up to a second longer with a device that leaves out its
+  own check of the new key.
 - In Sniff mode with short meetings, as Android asks for them, everything this board sent after its first packet (keys,
   volume) got stuck until Sniff mode ended. New in 0.3.0.
 

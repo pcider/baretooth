@@ -91,7 +91,12 @@ struct Bench {
     }
     void pump()
     {
-        for (int guard = 0; !wire.empty() && guard < 3000; guard++) {
+        for (int guard = 0; guard < 3000; guard++) {
+            if (wire.empty()) {
+                if (lmp[C].setup_wait == 0u && lmp[C].enc_wait == 0u) break;
+                btc_lmp_on_tick(&lmp[C]); /* it waits for a part of the setup which the module leaves out as the peripheral */
+                continue;
+            }
             auto x = std::move(wire.front());
             wire.pop_front();
             const int to = 1 - x.first;
@@ -1023,14 +1028,19 @@ static int test_peripheral_authenticates_first(void)
         br_sc_h4_h5(k, kAddr[C], kAddr[P], &rc[1], rp, sc4, sp4, aco);
         if (early) { /* LMP_accepted for the connection may come right in the middle too */
             hear(b, C, { (uint8_t)(3u << 1), 51u });
-            CHECK(b.wire.empty(), "not a second one in the middle of it");
+            CHECK(b.wire.size() == 1u && on_wire(b, C, { (uint8_t)(49u << 1) }), "LMP_setup_complete, and not a second one in the middle of it");
+            b.wire.clear();
         }
         hear(b, C, { (uint8_t)(12u << 1 | 1u), sp4[0], sp4[1], sp4[2], sp4[3] });
         CHECK(on_wire(b, C, { (uint8_t)(12u << 1 | 1u), sc4[0], sc4[1], sc4[2], sc4[3] }) && on_wire(b, C, { (uint8_t)(15u << 1), 1u }),
               "answered, and on to encryption");
         b.wire.clear();
         hear(b, C, { (uint8_t)(3u << 1), 51u });
-        CHECK(b.wire.empty(), "no second authentication");
+        CHECK(early ? b.wire.empty() : b.wire.size() == 1u && on_wire(b, C, { (uint8_t)(49u << 1) }), "LMP_setup_complete, once");
+        b.wire.clear();
+        for (int t = 0; t < 4; t++) btc_lmp_on_tick(&b.lmp[C]);
+        CHECK(!b.lmp[C].setup_wait && std::none_of(b.wire.begin(), b.wire.end(), [](const std::pair<int, Pdu> &x) { return (x.second[0] >> 1) == 11u; }),
+              "no second authentication");
         CHECK(btc_lmp_key_secure(&b.lmp[C]) && !b.lmp[C].setup_finished, "the key stays");
     }
     std::printf("PASS: the peripheral authenticates first\n");

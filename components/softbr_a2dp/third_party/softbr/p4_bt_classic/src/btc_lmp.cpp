@@ -651,6 +651,8 @@ static uint8_t my_init_tid(const btc_lmp_t *lmp)
  * 11838 (CVE-2019-9506) */
 #define BTC_LMP_ENC_KEY_MIN     7u
 #define BTC_LMP_ENC_RETRIES     3u
+/* Local change: how long the central waits for a peer that leaves out its part of the setup: half a second to a second */
+#define BTC_LMP_PART_TICKS      2u
 
 static void trace_put(btc_lmp_t *lmp, uint8_t dir, const uint8_t *pdu, uint8_t len)
 {
@@ -997,6 +999,18 @@ static void sc_key(const btc_lmp_t *lmp, uint8_t key[16], uint8_t iv[8])
 }
 #endif
 
+/* Local change: the peer has shown that it has the key; encryption is next. After a new pairing "an authentication in the
+ * reverse direction is performed" (4.2.1.1, 4.2.7.4): a request for encryption in the middle of it leaves the two sides with
+ * the ACOs of different authentications, and so with different keys. Its challenge is waited for, for a moment. */
+static void encrypt_next(btc_lmp_t *lmp)
+{
+    if (lmp->key_is_new && !lmp->peer_asked && !lmp->setup_finished && !is_periph(lmp)) {
+        lmp->enc_wait = BTC_LMP_PART_TICKS;
+    } else {
+        begin_encryption_flow(lmp);
+    }
+}
+
 static void start_au_rand_challenge(btc_lmp_t *lmp)
 {
 #if SOFTBR_WITH_SECURE_CONNECTIONS
@@ -1024,7 +1038,16 @@ static void begin_encryption_flow(btc_lmp_t *lmp)
         return;
     }
     lmp->enc_started = true;
+    lmp->enc_tid     = my_init_tid(lmp); /* local change */
+    lmp->enc_wait    = 0u;
     uint8_t p[2] = { (uint8_t)((LMP_ENCRYPTION_MODE_REQ << 1) | my_init_tid(lmp)), 1u };
+    tx_pdu(lmp, p, 2u);
+}
+
+/* Local change: the key size, which the central proposes once both want encryption, in the transaction of the request */
+static void tx_key_size(btc_lmp_t *lmp)
+{
+    const uint8_t p[2] = { (uint8_t)((LMP_ENCRYPTION_KEY_SIZE_REQ << 1) | lmp->enc_tid), lmp->enc_key_size };
     tx_pdu(lmp, p, 2u);
 }
 
@@ -1648,6 +1671,13 @@ static void send_next_encap_pubkey_chunk(btc_lmp_t *lmp)
     tx_pdu(lmp, p, 17u);
 }
 
+/* Local change: a key made on this link; the peer has not asked for it yet (encrypt_next) */
+static void key_is_new(btc_lmp_t *lmp)
+{
+    lmp->key_is_new = true;
+    lmp->peer_asked = false;
+}
+
 static void derive_ssp_link_key(btc_lmp_t *lmp)
 {
     const uint8_t *n1 = lmp->ssp_we_initiated ? lmp->local_nonce_le : lmp->peer_nonce_le;
@@ -1658,6 +1688,7 @@ static void derive_ssp_link_key(btc_lmp_t *lmp)
     br_ssp_f2(lmp->dhkey_le, pk_w(lmp), n1, n2, a1, a2, lmp->link_key);
     lmp->has_link_key = true;
     btc_lmp_set_key_secure(lmp, ssp_p256(lmp)); /* local change */
+    key_is_new(lmp);
     key_was_checked(lmp, oob_entry(lmp) || number_checks(lmp, lmp->peer_iocap)); /* by what was done, not by data that came since */
     lmp->ssp_active   = false;
     oob_end(lmp, true);
@@ -1814,6 +1845,23 @@ static bool au_wait(btc_lmp_t *lmp, const uint8_t rand[16], uint8_t tid)
 }
 #endif
 
+/* Local change: as the central, from a request for encryption (or for a pause) until it is on */
+static bool enc_on_its_way(const btc_lmp_t *lmp)
+{
+    return lmp->enc_settled || lmp->ep_state != BTC_EP_OFF || (lmp->enc_started && !lmp->encrypted);
+}
+
+/* Local change: our own challenge has no answer yet */
+static bool auth_under_way(const btc_lmp_t *lmp)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (lmp->sa_state != BTC_SA_IDLE) {
+        return true;
+    }
+#endif
+    return lmp->waiting_sres;
+}
+
 /* The peer wants to know whether we have the link key. */
 static void on_au_rand(btc_lmp_t *lmp, const uint8_t rand[16], uint8_t tid)
 {
@@ -1837,6 +1885,12 @@ static void on_au_rand(btc_lmp_t *lmp, const uint8_t rand[16], uint8_t tid)
         return;
     }
 #endif
+    /* Local change: two that cross would leave the sides with different ACOs. The central's goes on (2.5.1), and there is none
+     * between a request for encryption and its start (4.2.5.1). */
+    if (!is_periph(lmp) && (lmp->waiting_sres || enc_on_its_way(lmp))) {
+        tx_not_accepted(lmp, LMP_AU_RAND, lmp->waiting_sres ? 0x23u : 0x24u, tid);
+        return;
+    }
     uint8_t sres[4];
     br_crypto_e1(lmp->link_key, rand, lmp->local_bdaddr, sres, lmp->latest_aco);
     lmp->has_aco = true;
@@ -1844,13 +1898,18 @@ static void on_au_rand(btc_lmp_t *lmp, const uint8_t rand[16], uint8_t tid)
     res[0] = (uint8_t)((LMP_SRES << 1) | tid);
     memcpy(&res[1], sres, 4u);
     tx_pdu(lmp, res, 5u);
+    lmp->peer_asked = true; /* local change */
+    if (lmp->enc_wait != 0u) {
+        begin_encryption_flow(lmp);
+    }
 }
 
 static void start_auth_or_pairing_if_ready(btc_lmp_t *lmp)
 {
-    if (is_periph(lmp) || lmp->goal == BTC_LMP_GOAL_NAME_ONLY || lmp->auth_started) {
-        return;
+    if (is_periph(lmp) || lmp->goal == BTC_LMP_GOAL_NAME_ONLY || lmp->auth_started || lmp->enc_started || lmp->encrypted) {
+        return; /* local change, the last two: the peer has asked for encryption, and has it */
     }
+    lmp->setup_wait   = 0u; /* local change */
     lmp->auth_started = true;
 #if SOFTBR_WITH_SECURE_CONNECTIONS
     if (lmp->sa_state != BTC_SA_IDLE || lmp->authenticated) {
@@ -1865,6 +1924,23 @@ static void start_auth_or_pairing_if_ready(btc_lmp_t *lmp)
         start_ssp_pairing(lmp);
     } else {
         start_legacy_pin_pairing(lmp);
+    }
+}
+
+/* Local change: the peer's host has taken the connection. As a device in security mode 4 (Vol 3 Part C 5.2.2) we complete the
+ * setup first and pair, authenticate and encrypt after it. Done before it, as in mode 3, the peer's host may hear of a new
+ * connection and not that it is encrypted, and starts over when we ask for a channel. A peer in mode 3 does its own security
+ * procedures before its LMP_setup_complete, so that is waited for; one that never sends it, only for a moment. */
+static void host_connected(btc_lmp_t *lmp)
+{
+    if (is_periph(lmp) || lmp->goal == BTC_LMP_GOAL_NAME_ONLY) {
+        return;
+    }
+    send_setup_complete(lmp);
+    if (lmp->peer_setup_complete) {
+        start_auth_or_pairing_if_ready(lmp);
+    } else {
+        lmp->setup_wait = BTC_LMP_PART_TICKS;
     }
 }
 
@@ -2467,6 +2543,7 @@ static void ep_end(btc_lmp_t *lmp)
         }
     } else if (lmp->peer_pause && lmp->has_link_key) {
         lmp->enc_started = true;
+        lmp->enc_tid     = my_init_tid(lmp);
         send_start_enc_to_controller(lmp);
     } else {
         begin_encryption_flow(lmp);
@@ -2589,6 +2666,7 @@ static void ep_on_resume(btc_lmp_t *lmp, uint8_t tid)
         tx_not_accepted_ext(lmp, LMP_ESCAPE_4, LMP_EXT_RESUME_ENCRYPTION_REQ, 0x24u, tid);
     } else if (!lmp->enc_started) { /* else both asked for the pause, and ours to resume is on its way */
         lmp->enc_started = true;
+        lmp->enc_tid     = my_init_tid(lmp);
         ep_enter(lmp, BTC_EP_RESUMING);
         send_start_enc_to_controller(lmp);
     }
@@ -3473,6 +3551,22 @@ extern "C" void btc_lmp_on_tick(btc_lmp_t *lmp)
     if (sniff_on(lmp)) {
         sniff_tick(lmp); /* local change */
     }
+    /* Local change: the peer's part of the setup did not come (host_connected, encrypt_next). A pairing or an encryption that
+     * the peer has begun goes on first. */
+    if (lmp->setup_wait != 0u && --lmp->setup_wait == 0u && !lmp->setup_finished) {
+        if (keys_busy(lmp)) {
+            lmp->setup_wait = 1u;
+        } else {
+            start_auth_or_pairing_if_ready(lmp);
+        }
+    }
+    if (lmp->enc_wait != 0u && --lmp->enc_wait == 0u && !lmp->setup_finished) {
+        if (keys_busy(lmp)) {
+            lmp->enc_wait = 1u;
+        } else {
+            begin_encryption_flow(lmp);
+        }
+    }
     if (lmp->iocap_retry_in != 0u && --lmp->iocap_retry_in == 0u && !lmp->setup_finished) {
         start_ssp_pairing(lmp);
     }
@@ -3527,6 +3621,28 @@ static bool enc_too_early(const btc_lmp_t *lmp)
     }
 #endif
     return !lmp->has_aco || !key_usable(lmp);
+}
+
+/* Local change: why the peer's request for encryption is refused; 0: it is not. The central's procedure goes on when two
+ * cross (2.5.1). With encryption on, an LMP_accepted would have the peer hold its traffic back for a start that does not
+ * come (4.2.5.1). */
+static uint8_t enc_refusal(const btc_lmp_t *lmp)
+{
+    if (!is_periph(lmp)) {
+        if (lmp->encrypted) {
+            return 0x24u; /* LMP PDU Not Allowed */
+        }
+        if (lmp->enc_started) {
+            return 0x23u; /* LMP Error Transaction Collision */
+        }
+        if (auth_under_way(lmp)) {
+            return 0x2Au; /* Different Transaction Collision */
+        }
+        if (!lmp->authenticated && !lmp->setup_finished) {
+            return 0x25u; /* it has asked for our key and not shown its own yet */
+        }
+    }
+    return enc_too_early(lmp) ? 0x25u : 0u; /* Encryption Mode Not Acceptable */
 }
 
 /* Local change: the opcodes that the Core Specification assigns (Vol 2 Part C, 5.1) */
@@ -3966,6 +4082,9 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
     case LMP_SETUP_COMPLETE:
         send_setup_complete(lmp);
         lmp->peer_setup_complete = true;
+        if (lmp->setup_wait != 0u && !keys_busy(lmp)) {
+            start_auth_or_pairing_if_ready(lmp); /* local change: see host_connected */
+        }
         if (is_periph(lmp) && lmp->ops.peripheral_encryption && lmp->encrypted) {
             finish_setup(lmp, true, 0u); /* local change: the central's setup is done, and with it ours */
         }
@@ -4080,7 +4199,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             memcpy(lmp->latest_aco, lmp->pending_aco, 12u);
             lmp->has_aco = true;
             lmp->authenticated = true;
-            begin_encryption_flow(lmp);
+            encrypt_next(lmp); /* local change */
         } else {
             /* Stale Link Key: clear and fall back to fresh pairing! */
             key_is_stale(lmp);
@@ -4141,6 +4260,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         }
         lmp->has_link_key = true;
         btc_lmp_set_key_secure(lmp, false); /* local change */
+        key_is_new(lmp);
         key_was_checked(lmp, false);
         lmp->legacy_active = false;
         pair_wipe(lmp); /* local change */
@@ -4162,8 +4282,8 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             tx_not_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, 0x25u, tid);
         } else if (mode == 0u && sc_link(lmp)) {
             tx_not_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, 0x25u, tid); /* local change: "shall not be allowed" */
-        } else if (mode != 0u && mode <= 2u && enc_too_early(lmp)) {
-            tx_not_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, 0x25u, tid);
+        } else if (mode != 0u && mode <= 2u && enc_refusal(lmp) != 0u) {
+            tx_not_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, enc_refusal(lmp), tid); /* local change */
         } else if (mode <= 2u) {
             tx_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, tid);
 #if SOFTBR_WITH_SECURE_CONNECTIONS
@@ -4180,14 +4300,15 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             /* local change: as the central the rest is ours (4.2.5.1, 4.2.5.4): stop it, or the key size and the start */
             if (!is_periph(lmp) && mode == 0u && lmp->encrypted && lmp->ops.stop_encryption) {
                 lmp->ops.stop_encryption(lmp->ops.ctx);
-            } else if (!is_periph(lmp) && mode != 0u && !lmp->encrypted && !lmp->enc_started &&
-                       lmp->setup_finished && lmp->has_link_key) {
-                lmp->enc_started = true;
+            } else if (!is_periph(lmp) && mode != 0u && lmp->has_link_key) {
+                lmp->enc_started  = true;
+                lmp->enc_tid      = tid;
+                lmp->enc_wait     = 0u; /* ours is not needed any more */
+                lmp->enc_retry_in = 0u;
                 if (lmp->ep_state == BTC_EP_PAUSED) {
                     ep_enter(lmp, BTC_EP_RESUMING); /* no role switch from here on */
                 }
-                uint8_t p[2] = { (uint8_t)((LMP_ENCRYPTION_KEY_SIZE_REQ << 1) | my_init_tid(lmp)), lmp->enc_key_size };
-                tx_pdu(lmp, p, 2u);
+                tx_key_size(lmp);
             }
         } else {
             tx_not_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, 0x20u, tid);
@@ -4474,7 +4595,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             if (lmp->encrypted) {
                 finish_setup(lmp, true, 0u);
             } else {
-                start_auth_or_pairing_if_ready(lmp);
+                host_connected(lmp); /* local change */
             }
             break;
         case LMP_IN_RAND:
@@ -4496,8 +4617,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             if (is_periph(lmp) || !lmp->enc_started || lmp->encrypted) {
                 break; /* local change: asked for as the peripheral, the central goes on; or not asked for at all */
             }
-            uint8_t p[2] = { (uint8_t)((LMP_ENCRYPTION_KEY_SIZE_REQ << 1) | my_init_tid(lmp)), lmp->enc_key_size };
-            tx_pdu(lmp, p, 2u);
+            tx_key_size(lmp);
             break;
         }
         case LMP_SWITCH_REQ:

@@ -64,7 +64,12 @@ struct Bench {
     void say(int from, Pdu p) { put(from, std::move(p)); pump(); }
     void pump()
     {
-        for (int guard = 0; !wire.empty() && guard < 3000; guard++) {
+        for (int guard = 0; guard < 3000; guard++) {
+            if (wire.empty()) {
+                if (lmp[C].setup_wait == 0u && lmp[C].enc_wait == 0u) break;
+                btc_lmp_on_tick(&lmp[C]); /* it waits for a part of the setup which the module leaves out as the peripheral */
+                continue;
+            }
             auto x = std::move(wire.front());
             wire.pop_front();
             const int from = x.first, to = 1 - from;
@@ -869,11 +874,15 @@ static int test_out_of_order(void)
         }
     }
     /* on a link we opened: a peer that asks for a pairing before it has said what it is. The key we have for it stays */
-    for (int pin = 0; pin < 2; pin++) {
+    for (int k = 0; k < 3; k++) { /* 2: one that says it is from before 2.1 and then shows in its questions that it is not */
+        const int pin = k != 0;
         Bench b(true, true);
         CHECK(bonded(b), "bonded");
         bool sent = false;
         b.filter = [&](int from, Pdu &p) {
+            if (k == 1 && from == P && (p[0] >> 1) == 127u && p[1] == 3u) {
+                return false; /* LMP_features_req_ext: no such device asks for that */
+            }
             if (from == P && !sent && (p[0] >> 1) == 40) {
                 sent = true;
                 Pdu q(17u, 0x11u);
@@ -888,7 +897,7 @@ static int test_out_of_order(void)
         b.start();
         CHECK(sent && b.lmp[C].has_link_key && btc_lmp_key_secure(&b.lmp[C]) && !b.n[C].lk, "the key stays (%d)", pin);
         CHECK(pin ? b.sent(C, 4, 8) == 1 : b.sent(C, 127, 2) == 1, "refused");
-        CHECK(pin ? !b.up() : b.secure(), "%s", pin ? "no link" : "and the link comes up with it");
+        CHECK(k == 1 ? !b.up() && b.sent(C, 11) == 0 : b.secure(), "%s", k == 1 ? "no link" : "and the link comes up with it");
     }
     /* a central that remembers our features asks for nothing: the peripheral finds out before it answers */
     for (int k = 0; k < 3; k++) {

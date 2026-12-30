@@ -687,9 +687,10 @@ Evidence tags used throughout:
 - **Chips**: all
 - **Origin**: upstream (`esp32-p4-c6-le-audio` v0.2.1, MIT)
 - **Problem**: Asking for 3-slot TX packets (`LMP_max_slot_req(3)`) at the start of connection setup violated Core Spec Vol 2 Part C 4.1.10 and caused speakers to ignore or reject 3-slot packets (before sound trial 3). Some peers also stalled waiting for `LMP_setup_complete`.
-- **What was done**: The host sends `LMP_setup_complete` proactively once authentication/encryption finish, and waits until connection setup is complete before requesting `LMP_max_slot_req(3)`.
-- **Evidence**: **hardware measured**; resolved after sound trials 3 to 6 (2026-11-11).
-- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_lmp.cpp` `send_setup_complete()`, `finish_setup()`
+- **What was done**: The host sends `LMP_setup_complete` without waiting for the peer's, and requests `LMP_max_slot_req(3)` only when the link is encrypted and the setup finished.
+- **Changed on 2026-12-30** (local change): `LMP_setup_complete` used to follow encryption, which is the order of security mode 3. It now goes out as soon as the peer accepts `LMP_host_connection_req`, as a security mode 4 device does it (Vol 3 Part C 5.2.2). Pairing, authentication and encryption start when the peer's `LMP_setup_complete` has arrived, or after 0.5 to 1 s without it. Channels other than SDP still wait for encryption. A peer that refuses the host connection for security reasons (`0x05`, `0x06`) is authenticated first, as before.
+- **Evidence**: **hardware measured** for the slots and the unasked `LMP_setup_complete`; resolved after sound trials 3 to 6 (2026-11-11). The order of 2026-12-30 has passed host tests only (`test_lmp_setup_comes_before_security`).
+- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_lmp.cpp` `send_setup_complete()`, `host_connected()`, `finish_setup()`
 - **Status**: in use
 
 ### 42. Retries on refused SSP I/O capability and encryption mode requests
@@ -697,8 +698,9 @@ Evidence tags used throughout:
 - **Origin**: upstream (`esp32-p4-c6-le-audio` v0.2.1, MIT) for SSP retry; local change for encryption retry
 - **Problem**: Some headsets refuse `LMP_io_capability_req` with `LMP_EXT_NOT_ACCEPTED(0x24)` (LMP PDU Not Allowed / collision) or refuse `LMP_encryption_mode_req` with `0x25` while their own authentication of us is still running. Previously, ignoring the encryption refusal caused setup to hang until the host timed out.
 - **What was done**: Both refusals now arm a retry timer on `btc_lmp_on_tick()` (`BTC_LMP_ENC_RETRIES` / `BTC_LMP_ENC_RETRY_TICKS`) and re-send the request after a short pause.
-- **Evidence**: **hardware measured**; a pair of headphones (upstream, 2026-11-15) refused `LMP_io_capability_req` with `0x24`; a headset (2026-11-27) refused `LMP_encryption_mode_req` with `0x25`. Both connected after adding retries.
-- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_lmp.cpp` `BTC_LMP_IOCAP_RETRY_TICKS`, `BTC_LMP_IOCAP_RETRIES`, `BTC_LMP_ENC_RETRY_TICKS`, `BTC_LMP_ENC_RETRIES`, `btc_lmp_on_tick()`, `btc_lmp_on_pdu()`
+- **Changed on 2026-12-30** (local change): the `0x25` fits a request that comes too early. After a new pairing the peer authenticates us in turn (Vol 2 Part C 4.2.7.4), and the E0 key is made from the ciphering offset of the last authentication, so a request in the middle of it can leave the two sides with different keys. `LMP_encryption_mode_req` now follows our answer to the peer's `LMP_au_rand`, or 0.5 to 1 s without one. An `LMP_au_rand` that crosses ours is refused with `0x23`, and one between the request for encryption and its start with `0x24`. The retry stays for peers that still refuse.
+- **Evidence**: **hardware measured**; a pair of headphones (upstream, 2026-11-15) refused `LMP_io_capability_req` with `0x24`; a headset (2026-11-27) refused `LMP_encryption_mode_req` with `0x25`. Both connected after adding retries. The change of 2026-12-30 has passed host tests only (`test_lmp_both_have_the_same_key`, `test_lmp_speaker_asks_for_encryption`).
+- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_lmp.cpp` `BTC_LMP_IOCAP_RETRY_TICKS`, `BTC_LMP_IOCAP_RETRIES`, `BTC_LMP_ENC_RETRY_TICKS`, `BTC_LMP_ENC_RETRIES`, `BTC_LMP_PART_TICKS`, `encrypt_next()`, `on_au_rand()`, `enc_refusal()`, `btc_lmp_on_tick()`, `btc_lmp_on_pdu()`
 - **Status**: in use
 
 ### 43. Automatic fresh pairing on missing link key and legacy PIN fallback 0000 to 1234
