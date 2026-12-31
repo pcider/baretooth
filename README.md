@@ -25,8 +25,6 @@ If the board is not in the list or something else goes wrong, see the [help page
 You can also [download the player as one file](https://github.com/pcider/baretooth/releases/download/player/baretooth-player.html)
 and open it without the internet.
 
-<img src="docs/web-player.png" width="600" alt="The web player: a board and headphones are connected, and the demo tune plays">
-
 ## What works so far
 
 | | ESP32-C3 | ESP32-C6 | ESP32-S3 |

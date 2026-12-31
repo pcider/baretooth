@@ -6,8 +6,6 @@ A web page that turns an ESP32-C3, S3 or C6 into a Bluetooth sender for your com
 board, finds your headphones, and plays your music files on them. The files stay on your computer: the page reads them and
 sends the sound to the board over USB.
 
-![The page with a board and headphones connected, playing the demo tune](../docs/web-player.png)
-
 ## Use it
 
 You need a board with the chip's own USB port, a USB cable that carries data, and Chrome, Edge or Opera on a computer, or
