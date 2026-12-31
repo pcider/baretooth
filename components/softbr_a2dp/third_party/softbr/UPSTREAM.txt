@@ -210,3 +210,12 @@ The end of a link, marked "local change": HCI_Disconnect sends LMP_detach and en
 acknowledged it, after 200 ms at the latest (start_detach, br_i_detach_step in br_engine.c, called from br_slave.c too);
 a peer's LMP_detach ends the link with its reason once it has had time to hear our acknowledgement. Upstream dropped the
 link without a word. Test: run_detach in sim/sim_duplex.c.
+
+A phone or a PC as the source of an ESP32-S3 sink (SOFTBR_WITH_ROLE_SWITCH, BTC_ROLE_SWITCH_ASK=2), marked "local change".
+br_engine.c, the switch when we become the central: the FHS goes out on the old central's slot, the slot offset (always
+500 us) before our own, with our clock as it is then, and the other side (br_slave.c) looks for it there; SEQN starts
+again on the new piconet; LMP_stop_encryption_req and LMP_start_encryption_req carry the TID of the peer's request that
+led to them (enc_tid). btc_lmp.cpp: the switch is asked for at LMP_host_connection_req, whose answer waits for it
+(hc_held); as the central of a peer that opened the link we test the key too; f2 takes the central's nonce and address
+first, not the initiator's. br_slave.c: SL_BLIND_SENDS, off by default, counts a packet as delivered after so many sends
+whose acknowledgement could not be heard; br_engine_int.h: BR_RS_INSTANT_TICKS can be set.

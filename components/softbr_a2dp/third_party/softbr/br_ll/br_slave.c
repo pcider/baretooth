@@ -52,6 +52,17 @@
 #define SL_AGAIN         2u     /* so many repetitions of a packet that did not come are waited for, in their slots */
 #define SL_STEP_AFTER    3u             /* local change: empty exchanges in a row before the phase step (sl_link_arm) */
 
+/* Local change, off by default (0): a central that sends in every one of its slots (an iPhone, a PC with an Intel radio) acknowledges
+ * our packet in the slot right after it, where a C3 or S3 cannot listen (its answer's item ends about when that packet
+ * begins). The next packet, which it hears, comes after an answer slot without a packet and so says NAK, always: the same
+ * packet went for ever and pairing never ended (seen on the air 2026-12-30: 24 of 24 POLLs we were deaf to said ACK, 32 of
+ * 32 that we heard said NAK). A NAK in a later slot says nothing about our packet, so after this many of them, each after
+ * another transmission, it counts as delivered. A guess: a packet can be lost that way. Meant to carry the first LMP
+ * exchanges to a role switch; it was used with 5 on an ESP32-S3. */
+#ifndef SL_BLIND_SENDS
+#define SL_BLIND_SENDS 0
+#endif
+
 static const br_pkt_hdr_t k_null_hdr = { .lt_addr = 0u, .type = BR_PKT_NULL, .flow = 1u, .arqn = 0u, .seqn = 0u };
 
 /* Our native clock CLKN in 312.5 us ticks. Its wrap with the microsecond clock moves it once every 71 minutes,
@@ -492,8 +503,8 @@ static void sl_answer_late(br_engine_t *e, bool inquiry, uint32_t id_us)
 
 /* ==== Page response: the central's FHS and our acknowledgement ==== */
 
-/* Local change, role switch (br_engine.c): the new central's FHS comes in its own slots, the slot offset after the old
- * central slots (ours) from the instant on, on our old channel and access code; the ID answers it as in a page. */
+/* Local change, role switch (br_engine.c): the new central's FHS comes in the old central slots (ours) from the instant on, on
+ * our old channel and access code; the ID answers it as in a page. The new central's slots are the slot offset after them. */
 #define SL_RS_WIN_US 50u
 
 static void sl_rs_fhs_arm(br_engine_t *e)
@@ -578,7 +589,8 @@ static void sl_rs_fhs_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 	e->peer_dac_sw = br_syncword_from_lap(fhs.lap);
 	e->lt_addr     = fhs.lt_addr;
 	s->pclk            = (fhs.clk27_2 << 2) & CLK_MASK;
-	s->pclk_us         = ind->rx_timestamp_us;
+	/* its clock at the FHS; that pair of slots began this long before, unless its slots and ours are the same */
+	s->pclk_us         = ind->rx_timestamp_us - (e->rs.offset_us ? BR_TWO_SLOTS_US - e->rs.offset_us : 0u);
 	s->sync_us         = br_i_now(e);
 	s->next_clk        = (s->pclk + 4u) & CLK_MASK;
 	s->new_conn_end_us = s->sync_us + BR_RS_TIMEOUT_US;
@@ -709,6 +721,7 @@ void br_slave_fresh(br_engine_t *e)
 	s->last_x_heard = false;
 	s->last_x_data = false;
 	s->last_x_long = false;
+	s->blind_n     = 0u;
 	s->skips       = false;
 	s->refused     = false;
 	s->again_n     = 0u;
@@ -1106,6 +1119,7 @@ static void sl_link_arm(br_engine_t *e)
 	x->after_step    = (uint8_t)(((clk - base) & CLK_MASK) >> 2);
 	x->after_soonest = (uint8_t)(((soonest - base) & CLK_MASK) >> 2);
 	x->after_retry   = retry;
+	x->presume       = SL_BLIND_SENDS != 0 && link && s->blind_n == SL_BLIND_SENDS && clk != ((s->last_x_clk + 4u) & CLK_MASK);
 	const bool     ccm = BR_CCM(e); /* local change: the cipher does not depend on the slot */
 	/* a packet's key stream when one comes; all of it now as long as the key is in doubt (below) */
 	const bool     later = e->enc_rx_on && !ccm && !s->enc_tentative;
@@ -1425,6 +1439,12 @@ static void sl_link_take(br_engine_t *e, const br_radio_rx_ind_t *ind)
 			sl_link_up(e);
 		}
 		e->peer_flow_go = (r->hdr.flow != 0u);
+		if (x->acked) {
+			s->diag.presumed += r->hdr.arqn == 0u ? 1u : 0u;
+			s->blind_n = 0u;
+		} else if (x->nak && s->last_x_data && x->clk != ((s->last_x_clk + 4u) & CLK_MASK) && s->blind_n != SL_BLIND_SENDS) {
+			s->blind_n++;
+		}
 		if (x->acked && x->sent_next) {
 			br_i_process_acl_ack(e);
 			br_i_commit_next(e, &x->next); /* already on its way: data_sent is about it (the interrupt set it) */
@@ -1526,7 +1546,7 @@ static void sl_link_take(br_engine_t *e, const br_radio_rx_ind_t *ind)
 	if (x->after) {
 		/* local change: sl_link_arm. A packet that does not acknowledge ours counts as none: a central that sends in every
 		 * slot is heard in the wrong one too, which came after an answer slot it heard nothing in. */
-		sl_slot_judge(e, s->last_x_long, heard && !(s->last_x_data && x->nak));
+		sl_slot_judge(e, s->last_x_long, heard && !(s->last_x_data && (x->nak || (x->acked && r->hdr.arqn == 0u))));
 	}
 	s->last_x_clk   = x->clk;
 	s->last_x_heard = heard;
@@ -1601,8 +1621,8 @@ static uint8_t BR_ISR_CODE sl_which(const br_engine_t *e, const br_xchg_t *x, co
 	/* our data packet went out (or the radio has not said yet whether its first transmission did: then the central's
 	 * ARQN may be about an older packet, and the packet simply goes again) */
 	const bool known = x->has_data && s->data_sent && !(s->pend_tag != 0u && s->pend_first);
-	*acked = known && h->arqn != 0u;
 	const bool go   = h->flow != 0u;
+	*acked = known && (h->arqn != 0u || (x->presume && go));
 	const bool data = x->has_data && !x->light && !*acked && (!x->data_is_l2cap || go);
 	const bool next = !data && *acked && x->has_next && (!x->next.is_l2cap || go);
 	return data ? 0u : (next ? 2u : 1u);

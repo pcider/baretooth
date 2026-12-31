@@ -119,6 +119,7 @@ typedef struct {
 	 * interrupt at its end because the task had not got to it */
 	uint32_t more_task;
 	uint32_t more_isr;
+	uint32_t presumed; /* local change: packets of ours that count as delivered without an acknowledgement (br_slave.c) */
 } br_slave_diag_t;
 
 /* Allocate/initialize inside caller-provided storage (zero heap inside engine). */

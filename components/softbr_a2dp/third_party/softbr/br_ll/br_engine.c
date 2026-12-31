@@ -1353,14 +1353,10 @@ static void rs_refuse(br_engine_t *e, uint8_t st)
  * (Core Spec Vol 2 Part C 4.4.1), our slots being those of clk_ref. */
 static uint16_t rs_slot_offset(br_engine_t *e)
 {
-	sync_clk_to_now(e, br_i_now(e));
-	const uint32_t t_c = br_slave_us_of(e, br_slave_central_clk_now(e) & ~3u);
-	const uint32_t t_o = clk_to_us(e, e->clk_ref & ~3u);
-	int32_t d = (int32_t)(t_o - t_c) % (int32_t)BR_TWO_SLOTS_US;
-	if (d < 0) {
-		d += (int32_t)BR_TWO_SLOTS_US;
-	}
-	return (uint16_t)d;
+	/* local change: our clock is nobody else's yet, and br_rs_begin puts it where this says. Not 0: at 0 an Intel radio and an
+	 * Android phone disagree about the clock at the FHS. */
+	(void)e;
+	return 500u;
 }
 
 static bool rs_queue_slot_offset(br_engine_t *e, uint8_t tid)
@@ -1411,7 +1407,7 @@ void br_rs_begin(br_engine_t *e)
 		br_i_schedule_next_step(e);
 	} else {
 		const uint32_t t_b = clk_to_us(e, r->instant);
-		r->t0_us = t_b + r->offset_us;
+		r->t0_us = t_b; /* local change: the FHS comes in our own slot */
 		r->end_us = t_b + BR_RS_TIMEOUT_US;
 		e->sl.st  = SL_WAIT_FHS;
 		e->sl.x.armed = false;
@@ -1466,6 +1462,10 @@ static void rs_link_fields(br_engine_t *e)
 	e->size_suspect     = false;
 	e->rx_slots_allowed = 1u;
 	e->peer_arqn_to_send = 0u;
+	e->enc_tid = 0u;
+	/* local change: numbering starts again as on a new link: our first new packet has SEQN 1, the peer's first is new */
+	e->tx_seqn          = e->arq_waiting_ack ? 1u : 0u;
+	e->last_rx_seqn     = 0xFFu;
 	e->last_peer_rx_us  = br_i_now(e);
 	memset(&e->afh, 0, sizeof(e->afh));
 	e->afh_pending      = false;
@@ -1500,8 +1500,10 @@ static void rs_central_step(br_engine_t *e)
 		return;
 	}
 	e->build_class = 0u;
-	const uint32_t tx_clk = pick_next_master_clk(e, e->next_sched_clk);
-	const uint32_t tx_us  = clk_to_us(e, tx_clk);
+	/* local change: the FHS goes out on the old central's slot, the slot offset before ours */
+	const uint32_t early  = (r->phase == RS_TDD) ? r->offset_us : 0u;
+	const uint32_t tx_clk = br_i_pick_clk(e, e->next_sched_clk, early);
+	const uint32_t tx_us  = clk_to_us(e, tx_clk) - early;
 	br_radio_tx_req_t tx;
 	br_radio_rx_req_t rx;
 	memset(&rx, 0, sizeof(rx));
@@ -1528,7 +1530,8 @@ static void rs_central_step(br_engine_t *e)
 		fhs.nap             = e->local_nap;
 		fhs.class_of_device = e->cod;
 		fhs.lt_addr         = r->new_lt_addr;
-		fhs.clk27_2         = (tx_clk >> 2) & 0x03FFFFFFu;
+		/* local change: our own slot begins the slot offset after the FHS, so at the FHS our clock is still the pair before */
+		fhs.clk27_2         = ((tx_clk >> 2) - 1u) & 0x03FFFFFFu;
 		uint8_t fhs18[18];
 		br_fhs_pack(&fhs, fhs18);
 		/* "The LT_ADDR in the FHS packet header shall be the former LT_ADDR used by device A"; HEC and CRC with the
@@ -2608,6 +2611,7 @@ void br_i_link_fields_init(br_engine_t *e)
 	e->last_peer_rx_us    = e->ops.now_us ? e->ops.now_us(e->ops.ctx) : e->clk_ref_us;
 	e->rx_slots_allowed   = 1u;
 	e->enc_hold           = false; /* local change */
+	e->enc_tid            = 0u;
 	e->lmp_head = e->lmp_tail = e->lmp_count = 0;
 	e->acl_head = e->acl_tail = e->acl_count = 0;
 	e->rx_reasm_active    = false;
@@ -2697,6 +2701,11 @@ void br_i_accept_payload(br_engine_t *e, bool multislot, const uint8_t *body, ui
 
 	if (llid == BR_LLID_LMP) {
 		e->stats.lmp_rx_cnt++;
+		/* local change: LMP_encryption_mode_req, LMP_pause_encryption_req and LMP_resume_encryption_req open a transaction of the
+		 * peer's; what we stop or start for it carries its TID (an iPhone waits for ever after a stop with ours) */
+		if ((pay[0] >> 1) == 15u || ((pay[0] >> 1) == 127u && plen >= 2u && (pay[1] == 23u || pay[1] == 24u))) {
+			e->enc_tid = pay[0] & 1u;
+		}
 		/* Local change. What still comes in clear when encryption has started here holds nothing back, as nothing would
 		 * let it go again */
 		if (!BR_ENC_TENTATIVE(e)) {
@@ -3322,7 +3331,8 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		const uint8_t *kc_prime = &param[23];
 
 		uint8_t pdu[17];
-		pdu[0] = (uint8_t)((17u << 1) | 0u); /* LMP_start_encryption_req, TID=0 */
+		pdu[0] = (uint8_t)((17u << 1) | e->enc_tid); /* LMP_start_encryption_req */
+		e->enc_tid = 0u;
 		memcpy(&pdu[1], en_rand, 16);
 		if (!enqueue_lmp_tx(e, pdu, 17u)) {
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x07u, NULL, 0u);
@@ -3615,7 +3625,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 	case BR_VS_STOP_ENC_LMP: {
 		/* Local change: [magic4][0x13][handle2] as the central (Core Spec Vol 2 Part C 4.2.5.4, after the peer accepted
 		 * LMP_encryption_mode_req for no encryption) */
-		static const uint8_t pdu[1] = { (uint8_t)(18u << 1) }; /* LMP_stop_encryption_req, TID 0 */
+		const uint8_t pdu[1] = { (uint8_t)((18u << 1) | e->enc_tid) }; /* LMP_stop_encryption_req */
 		if (e->state != BR_STATE_CONNECTED || BR_PERIPH(e) || !e->enc_tx_on || e->enc_stop_pending) {
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x0Cu, NULL, 0u);
 			break;

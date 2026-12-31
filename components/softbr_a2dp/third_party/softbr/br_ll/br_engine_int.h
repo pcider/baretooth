@@ -134,6 +134,7 @@ typedef struct {
 	bool     after;           /* local change: a window placed by slot_after: */
 	uint8_t  after_step;      /* the central slots it is after the first one ... */
 	uint8_t  after_soonest;   /* ... and the least it could have been */
+	bool     presume;         /* local change: our packet counts as delivered whatever ARQN says (sl_link_arm) */
 	bool     after_retry;     /* ... an earlier slot, or the usual rule, tried again */
 	bool     data_is_l2cap;
 	bool     reply_ok[2];     /* the answers after a 1-slot and after a 3-slot packet are built */
@@ -261,6 +262,7 @@ typedef struct {
 	uint32_t last_x_clk;      /* local change: the last exchange's clock, and whether it heard a packet */
 	bool     last_x_heard;
 	bool     last_x_valid;
+	uint8_t  blind_n;         /* local change: times our packet went out and its acknowledgement could not be heard */
 	bool     last_x_long;     /* local change: the last exchange sent a packet of ours of 3 slots */
 	bool     skips;           /* local change: after an empty window it was too late for the next central slot */
 	bool     refused;         /* local change: the radio refused the last window */
@@ -391,7 +393,9 @@ enum {
 /* Old traffic stops this many clock ticks before the instant: a 3-slot packet and a 3-slot answer. */
 #define BR_RS_QUIET_TICKS  12u
 /* LMP_switch_req: the instant this far ahead (320 slots, 200 ms), as for LMP_set_afh. */
+#ifndef BR_RS_INSTANT_TICKS /* local change: with SL_BLIND_SENDS (br_slave.c) each PDU takes several sends: 4800 (1.5 s) then */
 #define BR_RS_INSTANT_TICKS 640u
+#endif
 
 typedef struct {
 	uint8_t  phase;          /* RS_* */
@@ -675,6 +679,7 @@ struct br_engine {
 	br_slave_t sl;
 #endif
 	br_rs_t    rs;             /* local change: role switch */
+	uint8_t    enc_tid;          /* local change: who asked for encryption to stop or go on: the TID of our stop and start (0: us) */
 	bool       enc_stop_pending; /* local change: our LMP_stop_encryption_req is out; its acknowledgement ends E0 */
 	uint8_t    detach;         /* local change: BR_DETACH_*, the link is ending in an orderly way */
 	uint8_t    detach_reason;  /* local change: for our host's HCI_Disconnection_Complete */

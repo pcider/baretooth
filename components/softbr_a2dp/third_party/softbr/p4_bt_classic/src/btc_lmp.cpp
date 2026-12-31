@@ -1650,10 +1650,13 @@ static void send_next_encap_pubkey_chunk(btc_lmp_t *lmp)
 
 static void derive_ssp_link_key(btc_lmp_t *lmp)
 {
-    const uint8_t *n1 = lmp->ssp_we_initiated ? lmp->local_nonce_le : lmp->peer_nonce_le;
-    const uint8_t *n2 = lmp->ssp_we_initiated ? lmp->peer_nonce_le  : lmp->local_nonce_le;
-    const uint8_t *a1 = lmp->ssp_we_initiated ? lmp->local_bdaddr   : lmp->peer_bdaddr;
-    const uint8_t *a2 = lmp->ssp_we_initiated ? lmp->peer_bdaddr    : lmp->local_bdaddr;
+    /* local change: f2 takes the central's nonce and address first (Vol 2 Part H 7.7.3), not the initiator's: the same unless
+     * the peer pairs and we have become its central */
+    const bool central = !is_periph(lmp);
+    const uint8_t *n1 = central ? lmp->local_nonce_le : lmp->peer_nonce_le;
+    const uint8_t *n2 = central ? lmp->peer_nonce_le  : lmp->local_nonce_le;
+    const uint8_t *a1 = central ? lmp->local_bdaddr   : lmp->peer_bdaddr;
+    const uint8_t *a2 = central ? lmp->peer_bdaddr    : lmp->local_bdaddr;
 
     br_ssp_f2(lmp->dhkey_le, pk_w(lmp), n1, n2, a1, a2, lmp->link_key);
     lmp->has_link_key = true;
@@ -1844,6 +1847,13 @@ static void on_au_rand(btc_lmp_t *lmp, const uint8_t rand[16], uint8_t tid)
     res[0] = (uint8_t)((LMP_SRES << 1) | tid);
     memcpy(&res[1], sres, 4u);
     tx_pdu(lmp, res, 5u);
+    /* local change: the peer opened the link, we have become its central and it has tested the key: now it waits for our test
+     * (an iPhone gave up after 30 s), and encryption follows from there */
+    if (lmp->peer_opened && !is_periph(lmp) && lmp->goal == BTC_LMP_GOAL_CONNECT && !lmp->setup_finished &&
+        !lmp->authenticated && !lmp->waiting_sres && !lmp->enc_started) {
+        lmp->auth_started = true;
+        start_au_rand_challenge(lmp);
+    }
 }
 
 static void start_auth_or_pairing_if_ready(btc_lmp_t *lmp)
@@ -2629,6 +2639,17 @@ static void sw_send_request(btc_lmp_t *lmp)
     }
 }
 
+/* local change: the answer kept back for the switch */
+static void hc_release(btc_lmp_t *lmp)
+{
+    if (!lmp->hc_held) {
+        return;
+    }
+    lmp->hc_held = false;
+    tx_accepted(lmp, LMP_HOST_CONNECTION_REQ, lmp->hc_tid); /* 0, also after the switch (4.1.1) */
+    lmp->host_conn_accepted = true;
+}
+
 static void sw_start(btc_lmp_t *lmp)
 {
     if (lmp->encrypted) {
@@ -3131,6 +3152,7 @@ extern "C" void btc_lmp_on_role_change(btc_lmp_t *lmp, uint8_t status, bool cent
     }
     if (status == 0u) {
         lmp->is_slave_sim = !central;
+        hc_release(lmp);
         /* "after a role switch, the value shall be 1 slot" (4.1.10), both ways: asked again as after the setup */
         peer_max_slots(lmp, 1u, 0u, 0u);
         if (central && lmp->goal == BTC_LMP_GOAL_CONNECT) {
@@ -3145,6 +3167,12 @@ extern "C" void btc_lmp_on_role_change(btc_lmp_t *lmp, uint8_t status, bool cent
         lmp->lsto_told = false;
         supervision(lmp, central ? BTC_LMP_SUPERVISION_SLOTS : BTC_LMP_SUPERVISION_DEFAULT_SLOTS);
     }
+    if (status == 0x35u && lmp->hc_held && lmp->sw_tries < 4u) {
+        lmp->hc_ticks = 0u;
+        sw_send_request(lmp); /* local change: once more; the link is of no use without the switch */
+        return;
+    }
+    hc_release(lmp);
     sw_encryption_again(lmp);
 }
 
@@ -3467,6 +3495,9 @@ extern "C" void btc_lmp_on_tick(btc_lmp_t *lmp)
         lmp->trace_tick++;
     }
     lmp->clear_ticks = lmp->encrypted ? 0u : (uint8_t)(lmp->clear_ticks + (lmp->clear_ticks < 0xFFu ? 1u : 0u));
+    if (lmp->hc_held && ++lmp->hc_ticks >= 10u && sw_st(lmp) != BTC_SW_AGREED) {
+        hc_release(lmp); /* local change: no answer to the switch request in 5 s */
+    }
     pair_tick(lmp);
     ep_tick(lmp); /* local change */
     sc_tick(lmp);
@@ -3959,6 +3990,16 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         break;
 
     case LMP_HOST_CONNECTION_REQ:
+        /* local change: become the central before anything else is done on the link (Vol 2 Part C 4.1.1 allows the switch
+         * between this request and its answer) */
+        if (lmp->switch_ask && is_periph(lmp) && switch_ok(lmp) && lmp->peer_role_switch && lmp->sw_tries == 0u &&
+            sw_st(lmp) == BTC_SW_IDLE && !lmp->encrypted && lmp->ops.request_switch && lmp->ops.role_switch) {
+            lmp->hc_held  = true;
+            lmp->hc_tid   = tid;
+            lmp->hc_ticks = 0u;
+            sw_send_request(lmp);
+            break;
+        }
         tx_accepted(lmp, LMP_HOST_CONNECTION_REQ, tid);
         lmp->host_conn_accepted = true; /* local change: on the peripheral, what we accepted */
         break;
@@ -4181,7 +4222,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             if (!is_periph(lmp) && mode == 0u && lmp->encrypted && lmp->ops.stop_encryption) {
                 lmp->ops.stop_encryption(lmp->ops.ctx);
             } else if (!is_periph(lmp) && mode != 0u && !lmp->encrypted && !lmp->enc_started &&
-                       lmp->setup_finished && lmp->has_link_key) {
+                       (lmp->setup_finished || lmp->peer_opened) && lmp->has_link_key) { /* local change: peer_opened, as above */
                 lmp->enc_started = true;
                 if (lmp->ep_state == BTC_EP_PAUSED) {
                     ep_enter(lmp, BTC_EP_RESUMING); /* no role switch from here on */
@@ -4608,6 +4649,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             if (sw_st(lmp) == BTC_SW_REQ_SENT) {
                 lmp->sw_state       = BTC_SW_IDLE;
                 lmp->sw_last_status = err;
+                hc_release(lmp);
                 sw_encryption_again(lmp);
             }
             break;

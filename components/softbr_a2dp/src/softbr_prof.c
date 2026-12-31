@@ -6,6 +6,8 @@
  * next and for whom: a task, or an interrupt. It uses system timer alarm 1, which nothing else has on a chip with one
  * core. It also sees code that runs with interrupts masked by FreeRTOS, since its priority is above that mask; only code
  * that clears the global interrupt bit stays hidden, and shows up at its end. tools/profile.py makes a table of it. */
+#include "sdkconfig.h"
+#if CONFIG_IDF_TARGET_ARCH_RISCV /* PlatformIO compiles every file in src/, for the ESP32-S3 too */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -150,3 +152,4 @@ __attribute__((constructor)) void softbr_prof_start(void)
 {
     (void)xTaskCreate(prof_task, "prof", 3072, NULL, 1, NULL);
 }
+#endif /* CONFIG_IDF_TARGET_ARCH_RISCV */

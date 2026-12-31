@@ -256,6 +256,8 @@ typedef struct btc_lmp {
     bool    peer_role_switch;     /* the peer's features: role switch */
     bool    setup_ok;
     uint8_t sw_state;             /* BTC_SW_* */
+    bool    hc_held;              /* local change: LMP_host_connection_req waits for the role switch we asked for */
+    uint8_t hc_tid, hc_ticks;
     uint8_t sw_tries;             /* our requests on this link */
     bool    enc_before_switch;    /* encryption was on: started again after the switch (or after a failed one) */
     /* Local change, pausing encryption for a switch or a new key (Core Spec Vol 2 Part C 4.2.5.5 to 4.2.5.8) */
