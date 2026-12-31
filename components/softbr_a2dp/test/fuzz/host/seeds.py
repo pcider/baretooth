@@ -397,7 +397,13 @@ def main():
 
     more, piece, last_piece = obex_msg(0x83, session), bytes([0x0B, 200]), bytes([0x1B, 90])
     ticks, found = bytes([0x47, 0x47]), bytes([0x06])
+    # Found by a run on 2026-12-31: the peer agrees on 488 bytes, then on 2567 while the channel is open, and gets a longer
+    # piece of the picture than the first allows.
+    new_mtu = bytes.fromhex(
+        "1000b8b80100000501ff1004410054640102070a034004031904030104031d0403010403010416dc05032404031904030304430104070a03"
+        "40040304030104031d04031d04030104000200bc030b0311042f0003020301")
     emit("fuzz_cover", [
+        ("source_new_mtu", new_mtu),
         ("source", cover_seed(
             0, obex_msg(0x80, b"\x15\x00" + (600).to_bytes(2, "big") + obex_header(0x46, service)), ack,
             cover_get(b"x-bt/img-thm", 1), ack, more, ack, more, ack, cover_get(b"x-bt/img-properties", 1), ack,

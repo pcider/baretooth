@@ -33,7 +33,9 @@ struct Peer {
     uint8_t     ident;         /* of the host's last configuration request */
     uint16_t    control, data; /* the host's channels */
     uint8_t     tx, rx;        /* the peer's numbers */
-    uint16_t    mtu;
+    uint16_t    mtu;           /* as agreed last: it can change while the channel is open */
+    uint16_t    mtu_asked;     /* in the request that the host is answering, 0: nothing about it */
+    uint16_t    mtu_part;      /* in the parts before it, of a request in several */
 };
 
 void ensure(bool ok)
@@ -41,6 +43,19 @@ void ensure(bool ok)
     if (!ok) {
         std::abort();
     }
+}
+
+/* The MTU in a configuration request. An option that is longer than the request ends the list, as at the host. */
+uint16_t asked_mtu(const uint8_t *p, uint16_t len)
+{
+    uint16_t mtu = 0u;
+    for (uint16_t at = 8u; at + 2u <= len && at + 2u + p[at + 1u] <= len; at = (uint16_t)(at + 2u + p[at + 1u])) {
+        if ((p[at] & 0x7Fu) == 1u && p[at + 1u] >= 2u) {
+            mtu = (uint16_t)(p[at + 2u] | (p[at + 3u] << 8));
+            mtu = mtu < 48u ? (uint16_t)48u : mtu;
+        }
+    }
+    return mtu;
 }
 
 void pdu(Peer *c, uint16_t cid, const uint8_t *p, uint16_t len)
@@ -56,6 +71,7 @@ void pdu(Peer *c, uint16_t cid, const uint8_t *p, uint16_t len)
     if (len > 0u) {
         std::memcpy(&b[4], p, len);
     }
+    c->mtu_asked = cid == 1u && len >= 8u && p[0] == 0x04u ? asked_mtu(p, len) : (uint16_t)0u;
     btc_upper_on_l2cap_pdu(&c->u, b, (uint16_t)(4u + len));
     std::free(b);
 }
@@ -70,6 +86,16 @@ void host_sent(Peer *c, const uint8_t *b, uint16_t len)
             (b[10] == (uint8_t)kControl ? c->control : c->data) = (uint16_t)(b[8] | (b[9] << 8));
         } else if (b[4] == 0x04u) {
             c->ident = b[5];
+        }
+        const uint16_t theirs = (uint16_t)(b[8] | (b[9] << 8)), last = (uint16_t)(b[10] | (b[11] << 8));
+        if ((b[4] == 0x02u && theirs != 1u) || (b[4] == 0x03u && last == kData && b[12] == 0u && b[13] == 0u)) {
+            c->mtu      = 672u; /* a new channel, until the peer says something else */
+            c->mtu_part = 0u;
+        } else if (b[4] == 0x05u && theirs == kData && len >= 14u && b[12] == 0u && b[13] == 0u) {
+            const uint16_t mtu = c->mtu_asked != 0u ? c->mtu_asked : c->mtu_part;
+            const bool     more = (last & 1u) != 0u;
+            c->mtu_part = more ? mtu : (uint16_t)0u;
+            c->mtu      = more || mtu == 0u ? c->mtu : mtu;
         }
     } else if (cid == kData && len >= 8u && !(b[4] & 1u)) {
         c->rx = (uint8_t)(((b[4] >> 1) + 1u) & 63u);
